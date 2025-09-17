@@ -1,0 +1,556 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lab Inventory Semantic Search (Client‑only)</title>
+  <!-- TailwindCSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- PapaParse for CSV parsing -->
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+  <!-- Transformers.js (browser embeddings) -->
+  <script src="https://cdn.jsdelivr.net/npm/@xenova/transformers"></script>
+  <!-- RDKit.js (WASM) for SMARTS/SMILES substructure matching) -->
+  <script src="https://unpkg.com/rdkit/Code/MinimalLib/dist/RDKit_minimal.js"></script>
+  <style>
+    .hint-badge{display:inline-block;padding:.125rem .5rem;border-radius:.5rem;background:#eef2ff;color:#3730a3;font-size:.75rem;margin-right:.25rem;margin-bottom:.25rem}
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800">
+  <div class="max-w-6xl mx-auto p-6">
+    <header class="mb-6">
+      <h1 class="text-2xl font-bold">🧪 Lab Inventory Search — 私有数据、本地运行</h1>
+      <p class="text-sm text-slate-600 mt-1">支持 <strong>Google Sheet 链接</strong> 或 <strong>本地 CSV</strong>。在浏览器内做语义检索 + SMARTS 子结构过滤。无需后端，适合放到 GitHub Pages。</p>
+    </header>
+
+    <!-- Settings / Concepts (in-page, no code change later) -->
+    <section class="bg-white shadow rounded-2xl p-5 mb-6">
+      <div class="flex items-center justify-between">
+        <h2 class="font-semibold">⚙️ 设置（可选）</h2>
+        <button id="btnToggleSettings" class="text-sm text-indigo-700 underline">展开/收起</button>
+      </div>
+      <div id="settingsPanel" class="mt-3 hidden">
+        <div class="grid md:grid-cols-2 gap-6">
+          <div>
+            <h3 class="font-medium mb-2">自定义概念（无需改代码）</h3>
+            <p class="text-xs text-slate-500 mb-2">当查询中命中任意 <em>synonyms</em> 时，应用该概念的过滤条件。可保存到浏览器 <code>localStorage</code>，下次自动生效。你也可以导出/导入 JSON 与同事共享。</p>
+            <textarea id="conceptsJson" rows="14" class="w-full border rounded-xl px-3 py-2 font-mono text-xs" placeholder="{\n  &quot;concepts&quot;: {\n    // 默认空，不需要填任何东西也能用（配合 LLM 辅助）。\n  }\n}"></textarea>
+            <div class="mt-2 flex gap-2">
+              <button id="btnConceptsLoadSample" class="px-3 py-1.5 rounded bg-slate-200">载入示例</button>
+              <button id="btnConceptsSave" class="px-3 py-1.5 rounded bg-emerald-600 text-white">保存到浏览器</button>
+              <button id="btnConceptsReset" class="px-3 py-1.5 rounded bg-rose-600 text-white">清空自定义</button>
+              <button id="btnConceptsDownload" class="px-3 py-1.5 rounded bg-slate-200">导出 JSON</button>
+              <input id="conceptsUpload" type="file" accept="application/json" class="hidden" />
+              <button id="btnConceptsUpload" class="px-3 py-1.5 rounded bg-slate-200">导入 JSON</button>
+            </div>
+            <p class="text-xs text-slate-500 mt-2">结构过滤需要数据含 <code>SMILES</code> 列。<br/>注意：概念名不重要，<em>synonyms</em> 决定触发。</p>
+          </div>
+          <div>
+            <h3 class="font-medium mb-2">LLM 辅助解析（默认已开启）</h3>
+            <p class="text-xs text-slate-500 mb-2">“随时问、都能懂”：模型只用于<strong>解析查询文本</strong>→ 生成 JSON 过滤（keywords/smarts/location）。库存数据始终留在浏览器本地。需要端点允许 CORS（本地 Ollama 通常需小代理）。</p>
+            <label class="inline-flex items-center mb-2">
+              <input id="llmEnabled" type="checkbox" class="mr-2" checked />启用 LLM 辅助
+            </label>
+            <div class="grid grid-cols-1 gap-2">
+              <input id="llmUrl" class="w-full border rounded-xl px-3 py-2 text-sm" value="http://localhost:11434/api/generate" />
+              <input id="llmModel" class="w-full border rounded-xl px-3 py-2 text-sm" value="llama3.1:8b" />
+              <input id="llmKey" class="w-full border rounded-xl px-3 py-2 text-sm" placeholder="API Key（若需要）" />
+            </div>
+            <p class="text-xs text-slate-500 mt-2">若直连被 CORS 拦截，可在本地起一个允许 CORS 的反向代理把浏览器请求转发至 Ollama。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dataset loader -->
+    <section class="bg-white shadow rounded-2xl p-5 mb-6">
+      <h2 class="font-semibold mb-3">1) 载入数据（选其一）</h2>
+      <div class="grid md:grid-cols-2 gap-4">
+        <div class="space-y-2">
+          <label class="block text-sm font-medium">A. 粘贴 Google Sheet 链接</label>
+          <input id="gsheetUrl" type="url" placeholder="https://docs.google.com/spreadsheets/d/…" class="w-full border rounded-xl px-3 py-2" />
+          <div class="flex gap-2">
+            <button id="btnFetchSheet" class="px-4 py-2 rounded-xl bg-indigo-600 text-white disabled:opacity-50">加载表格</button>
+            <span id="sheetStatus" class="text-sm text-slate-600"></span>
+          </div>
+          <p class="text-xs text-slate-500">建议使用“<strong>发布到网络</strong>”（File → Share → Publish to web）得到的 CSV/链接；或把共享设置为“Anyone with the link”。页面会自动把常见链接改成 CSV 导出地址（<code>export?format=csv</code> / <code>gviz/tq?tqx=out:csv</code>）。若遇到 CORS 拦截，请改用“发布到网络”。</p>
+        </div>
+        <div class="space-y-2">
+          <label class="block text-sm font-medium">B. 或选择本地 CSV</label>
+          <input id="fileInput" type="file" accept=".csv,.tsv,.txt" class="block w-full text-sm" />
+          <button id="btnLoad" class="px-4 py-2 rounded-xl bg-indigo-600 text-white disabled:opacity-50">加载并建索引</button>
+          <div><span id="loadStatus" class="text-sm text-slate-600"></span></div>
+        </div>
+      </div>
+      <p class="text-xs text-slate-500 mt-3">最低需要 <code>Name</code> 列（或“品名/化合物”）；如需子结构过滤，请提供 <code>SMILES</code> 列。列名不规范也没关系，系统会尝试自动识别。</p>
+    </section>
+
+    <!-- Search controls (ONE BOX) -->
+    <section class="bg-white shadow rounded-2xl p-5 mb-6">
+      <h2 class="font-semibold mb-3">2) 查询</h2>
+      <div>
+        <label class="block text-sm font-medium mb-1">在这里随便说（单框即可）</label>
+        <input id="qInput" type="text" placeholder="例如：‘在 GB - LA - 3 的含 N–S 键氧化剂’，或 ‘找找含 PPh4 的化合物’，或 ‘烯丙基上带吸电子基团’" class="w-full border rounded-xl px-3 py-2" />
+      </div>
+      <div class="mt-3 text-xs text-slate-500">系统会自动：① 语义召回；② 从语句里提取键型（N–S/S–S/C#C/C=C 等）做 SMARTS 过滤；③ 识别位置并匹配到 <code>Location</code>；④ 可用 LLM 把复杂需求即时拆成过滤条件。无需额外填框。</div>
+      <div class="mt-4 flex gap-3">
+        <button id="btnSearch" class="px-4 py-2 rounded-xl bg-emerald-600 text-white disabled:opacity-50">检索</button>
+        <button id="btnExport" class="px-4 py-2 rounded-xl bg-slate-200 text-slate-900 disabled:opacity-50">导出结果 CSV</button>
+        <span id="searchStatus" class="text-sm text-slate-600"></span>
+      </div>
+      <div id="parseHints" class="mt-3"></div>
+    </section>
+
+    <!-- Results table -->
+    <section class="bg-white shadow rounded-2xl p-5">
+      <div class="flex items-center justify-between mb-3">
+        <h2 class="font-semibold">结果</h2>
+        <div class="text-sm text-slate-500"><span id="resultCount">0</span> 条</div>
+      </div>
+      <div class="overflow-auto">
+        <table class="min-w-full text-sm" id="resultTable">
+          <thead class="bg-slate-100 text-slate-700">
+            <tr>
+              <th class="text-left px-3 py-2">#</th>
+              <th class="text-left px-3 py-2">Name</th>
+              <th class="text-left px-3 py-2">CAS</th>
+              <th class="text-left px-3 py-2">SMILES</th>
+              <th class="text-left px-3 py-2">Location</th>
+              <th class="text-left px-3 py-2">Vendor</th>
+              <th class="text-left px-3 py-2">Notes</th>
+              <th class="text-left px-3 py-2">Score</th>
+            </tr>
+          </thead>
+          <tbody id="resultBody" class="divide-y"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="text-xs text-slate-500 mt-6">
+      <p>完全在浏览器本地运行。若启用 SMARTS 过滤，需要表格里有 <code>SMILES</code> 列。</p>
+    </footer>
+  </div>
+
+<script>
+  // -------------------- Utilities --------------------
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const txt = (x) => (x == null ? '' : String(x));
+
+  function normalizeColumns(row) {
+    const mapping = {
+      Name: [/^name$/i, /品名|化合物|reagent/i],
+      CAS: [/cas/i],
+      SMILES: [/smiles|结构|structure/i],
+      Location: [/loc|cabinet|储存|位置|drawer|fridge|冰箱/i],
+      Vendor: [/vendor|supplier|公司/i],
+      Notes: [/note|备注|comment|description/i],
+    };
+    const out = {};
+    for (const [k, patterns] of Object.entries(mapping)) {
+      for (const key of Object.keys(row)) {
+        if (patterns.some(p => p.test(key))) { out[k] = row[key]; break; }
+      }
+    }
+    for (const key of Object.keys(row)) {
+      if (!(key in out)) out[key] = row[key];
+    }
+    return out;
+  }
+
+  function buildTextRow(r) {
+    const fields = ['Name','Notes','Vendor','Location','CAS'];
+    return fields.filter(f => r[f]).map(f => `${f}: ${r[f]}`).join('\n');
+  }
+
+  function uniqueLocations(rows){
+    const set = new Set();
+    rows.forEach(r=>{ if (r.Location && String(r.Location).trim()) set.add(String(r.Location).trim()); });
+    return Array.from(set).sort((a,b)=>a.localeCompare(b));
+  }
+
+  function detectLocationsFromQuery(q, rows){
+    const ql = q.toLowerCase();
+    const locs = uniqueLocations(rows);
+    const hits = [];
+    for(const L of locs){
+      const Ls = L.toLowerCase();
+      if (Ls.length>=3 && ql.includes(Ls)) hits.push(L);
+    }
+    const m = q.match(/(柜\s*[A-Za-z0-9\-]+|冰箱\s*[A-Za-z0-9\-]+|fridge\s*[A-Za-z0-9\-]+|cabinet\s*[A-Za-z0-9\-]+)/gi);
+    if (m){
+      for(const token of m){
+        const t = token.replace(/\s+/g,'').toLowerCase();
+        for(const L of locs){
+          if (L.replace(/\s+/g,'').toLowerCase().includes(t)) hits.push(L);
+        }
+      }
+    }
+    return Array.from(new Set(hits));
+  }
+
+  // -------------------- Google Sheet fetch --------------------
+  function parseGSheetUrl(u){
+    try{
+      const url = new URL(u);
+      const isDocs = url.hostname.includes('docs.google.com');
+      const hasExport = /\/export\?/.test(url.pathname+url.search);
+      const hasGviz = /\/gviz\//.test(url.pathname);
+      let id = null, gid = null;
+      const m = url.pathname.match(/\/d\/([a-zA-Z0-9-_]+)/);
+      if (m) id = m[1];
+      const g = url.searchParams.get('gid');
+      if (g) gid = g;
+      return { url, isDocs, hasExport, hasGviz, id, gid };
+    }catch(e){ return {error:e}; }
+  }
+
+  async function fetchText(url){
+    const r = await fetch(url, { mode: 'cors' });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.text();
+  }
+
+  async function fetchCSVFromGSheet(inputUrl){
+    const info = parseGSheetUrl(inputUrl);
+    const tried = [];
+
+    if (!info.error && info.isDocs && (info.hasExport || info.hasGviz)){
+      const u1 = new URL(inputUrl);
+      if (u1.searchParams.get('tqx') === null && /\/gviz\//.test(u1.pathname)){
+        u1.searchParams.set('tqx','out:csv');
+      }
+      tried.push(u1.href);
+      try{ return await fetchText(u1.href); }catch(e){ }
+    }
+
+    if (info.id){
+      const u2 = `https://docs.google.com/spreadsheets/d/${info.id}/export?format=csv&gid=${info.gid || '0'}`;
+      tried.push(u2);
+      try{ return await fetchText(u2); }catch(e){ }
+      const u3 = `https://docs.google.com/spreadsheets/d/${info.id}/gviz/tq?tqx=out:csv`;
+      tried.push(u3);
+      try{ return await fetchText(u3); }catch(e){ }
+    }
+
+    tried.push(inputUrl);
+    return await fetchText(inputUrl);
+  }
+
+  async function rowsFromCSVText(text){
+    return new Promise((resolve, reject) => {
+      Papa.parse(text, { header:true, skipEmptyLines:true, complete:r=>resolve(r.data), error:reject });
+    });
+  }
+
+  // -------------------- Embeddings --------------------
+  let extractor = null;
+  async function ensureExtractor(){
+    if (extractor) return extractor;
+    const { pipeline } = window.transformers;
+    extractor = await pipeline('feature-extraction', 'Xenova/paraphrase-multilingual-MiniLM-L12-v2');
+    return extractor;
+  }
+
+  async function embedText(text){
+    const pipe = await ensureExtractor();
+    const out = await pipe(text, { pooling:'mean', normalize:true });
+    return out.data ? out.data : out;
+  }
+
+  function cosineSim(a, b){
+    let dot=0, na=0, nb=0;
+    for(let i=0;i<a.length;i++){ dot+=a[i]*b[i]; na+=a[i]*a[i]; nb+=b[i]*b[i]; }
+    return dot / Math.max(1e-8, Math.sqrt(na)*Math.sqrt(nb));
+  }
+
+  // -------------------- SMARTS --------------------
+  let RDKit = null;
+  async function ensureRDKit(){ if (RDKit) return RDKit; RDKit = await window.initRDKitModule(); return RDKit; }
+
+  function autoSmartsFromQuestion(q){
+    const BONDS = [
+      { re: /([A-Z][a-z]?)\s*[#]\s*([A-Z][a-z]?)/g, type:'#' },
+      { re: /([A-Z][a-z]?)\s*[=]\s*([A-Z][a-z]?)/g, type:'=' },
+      { re: /([A-Z][a-z]?)\s*[\-–—−]\s*([A-Z][a-z]?)/g, type:'-' },
+    ];
+    const out = new Set();
+    for (const {re,type} of BONDS){
+      for (const m of q.matchAll(re)){
+        const a=m[1], b=m[2];
+        if (type==='#') out.add(`[${a}]#[${b}]`);
+        else if (type==='=') out.add(`[${a}]=[${b}]`);
+        else out.add(`[${a}]-[${b}]`);
+      }
+    }
+    return Array.from(out);
+  }
+
+  // Concepts config stored in localStorage (default empty)
+  function getConcepts(){
+    try{
+      const raw = localStorage.getItem('chem-inventory-concepts');
+      if (!raw) return { concepts: {} };
+      const obj = JSON.parse(raw);
+      if (!obj.concepts) obj.concepts = {};
+      return obj;
+    }catch(e){ return { concepts: {} }; }
+  }
+  function setConcepts(obj){ localStorage.setItem('chem-inventory-concepts', JSON.stringify(obj)); }
+  function sampleConcepts(){
+    return {
+      concepts: {
+        PPh4: {
+          synonyms: ["pph4","tetraphenylphosphonium","四苯基膦","PPh4"],
+          keywords_all: ["pph4"],
+          smarts_all: ["[P+]([cH]1cccc1)([cH]1cccc1)([cH]1cccc1)([cH]1cccc1)"]
+        },
+        allyl_with_EWG: {
+          synonyms: ["allyl ewg","烯丙基 吸电子","烯丙 吸电子","allyl electron-withdrawing"],
+          smarts_all: ["[C]=[C]-[CH2]"],
+          smarts_any_groups: [["$([CX3](=O)[OX1,O-])","$([CX3](=O)[NX3])","$([N+](=O)[O-])","$([S](=O)(=O))","$([C]#N)","$([C](F)(F)F)"]],
+          keywords_any: ["allyl","烯丙"]
+        }
+      }
+    };
+  }
+
+  async function llmInterpretIfEnabled(q){
+    const enabled = document.getElementById('llmEnabled').checked;
+    if (!enabled) return null;
+    const url = document.getElementById('llmUrl').value.trim();
+    const model = document.getElementById('llmModel').value.trim();
+    const key = document.getElementById('llmKey').value.trim();
+    if (!url || !model) return null;
+
+    const sys = "You convert a chemistry search query into JSON filters over a lab inventory. Only output JSON: {keywords_all?, keywords_any?, smarts_all?, smarts_any_groups?, locations_any?}. Keep it concise.";
+    const user = q;
+
+    try{
+      // OpenAI style
+      if (/openai\.com\/.+chat\/completions/.test(url)){
+        const r = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json','Authorization': key?`Bearer ${key}`:undefined }, body: JSON.stringify({ model, messages:[{role:'system', content:sys},{role:'user', content:user}], temperature:0 }) });
+        const j = await r.json();
+        const content = j.choices?.[0]?.message?.content || '{}';
+        return JSON.parse(content);
+      }
+      // Ollama style
+      if (/\/api\/generate$/.test(url)){
+        const r = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ model, prompt: `${sys}\n\n${user}\n\nJSON only:`, stream:false }) });
+        const j = await r.json();
+        return JSON.parse(j.response || '{}');
+      }
+    }catch(e){ console.warn('LLM parse failed', e); return null; }
+    return null;
+  }
+
+  function applyConceptsFromQuery(q){
+    const conf = getConcepts();
+    const qlow = q.toLowerCase();
+    const filters = { keywords_all:[], keywords_any:[], smarts_all:[], smarts_any_groups:[], locations_any:[] };
+    for (const [name, spec] of Object.entries(conf.concepts || {})){
+      const syns = (spec.synonyms||[]).map(s=>String(s).toLowerCase());
+      if (syns.some(s=>qlow.includes(s))){
+        (spec.keywords_all||[]).forEach(x=>filters.keywords_all.push(x));
+        (spec.keywords_any||[]).forEach(x=>filters.keywords_any.push(x));
+        (spec.smarts_all||[]).forEach(x=>filters.smarts_all.push(x));
+        (spec.smarts_any_groups||[]).forEach(g=>filters.smarts_any_groups.push(g));
+        (spec.locations_any||[]).forEach(x=>filters.locations_any.push(x));
+      }
+    }
+    return filters;
+  }
+
+  function interpretQuery(q){
+    const baseSmarts = autoSmartsFromQuestion(q);
+    const baseLocs = detectLocationsFromQuery(q, ROWS);
+    const conceptFilters = applyConceptsFromQuery(q); // 默认空，不影响
+    return { smarts: baseSmarts.concat(conceptFilters.smarts_all||[]), smartsAnyGroups: conceptFilters.smarts_any_groups||[], locs: baseLocs.concat(conceptFilters.locations_any||[]), textNeedlesAll: (conceptFilters.keywords_all||[]), textNeedlesAny: (conceptFilters.keywords_any||[]) };
+  }
+
+  function renderHints(h){
+    const el = document.getElementById('parseHints');
+    const parts = [];
+    if (h.smarts && h.smarts.length) parts.push(`<span class="text-xs mr-2">SMARTS (AND):</span>` + h.smarts.map(s=>`<span class="hint-badge">${s}</span>`).join(''));
+    if (h.smartsAnyGroups && h.smartsAnyGroups.length){
+      const or = h.smartsAnyGroups.map((grp,i)=>`<span class="hint-badge">OR组${i+1}:${grp.length}</span>`).join(' ');
+      parts.push(`<span class="text-xs mr-2">SMARTS (OR):</span>` + or);
+    }
+    if (h.locs && h.locs.length) parts.push(`<span class="text-xs mr-2">位置:</span>` + h.locs.map(s=>`<span class="hint-badge">${s}</span>`).join(''));
+    if (h.textNeedlesAll && h.textNeedlesAll.length) parts.push(`<span class="text-xs mr-2">关键词(ALL):</span>` + h.textNeedlesAll.map(s=>`<span class="hint-badge">${s}</span>`).join(''));
+    if (h.textNeedlesAny && h.textNeedlesAny.length) parts.push(`<span class="text-xs mr-2">关键词(ANY):</span>` + h.textNeedlesAny.map(s=>`<span class="hint-badge">${s}</span>`).join(''));
+    el.innerHTML = parts.length ? parts.join('<br/>') : '<span class="text-xs text-slate-400">（未解析出结构/位置/关键词，仅做语义检索）</span>';
+  }
+
+  // -------------------- Search --------------------
+  async function searchNow(){
+    const q = document.getElementById('qInput').value.trim();
+    const status = document.getElementById('searchStatus');
+    if (status) status.textContent = '检索中…';
+
+    // Try LLM assist first (enabled by default); fall back to heuristics
+    let parsed = await llmInterpretIfEnabled(q);
+    if (!parsed) {
+      const { smarts, smartsAnyGroups, locs, textNeedlesAll, textNeedlesAny } = interpretQuery(q);
+      parsed = { smarts_all: smarts, smarts_any_groups: smartsAnyGroups, locations_any: locs, keywords_all: textNeedlesAll, keywords_any: textNeedlesAny };
+    }
+
+    renderHints({ smarts: parsed.smarts_all||[], smartsAnyGroups: parsed.smarts_any_groups||[], locs: parsed.locations_any||[], textNeedlesAll: parsed.keywords_all||[], textNeedlesAny: parsed.keywords_any||[] });
+
+    const qemb = await embedText(q || '');
+    const scores = EMBEDDINGS.map((e, i) => ({ i, s: cosineSim(e, qemb) }));
+    scores.sort((a,b) => b.s - a.s);
+    let idxs = scores.slice(0, 200).map(x => x.i);
+
+    const HAS_SMILES = ROWS.some(r => r.SMILES && String(r.SMILES).trim());
+    if (((parsed.smarts_all&&parsed.smarts_all.length) || (parsed.smarts_any_groups&&parsed.smarts_any_groups.length)) && HAS_SMILES){ await ensureRDKit(); }
+
+    if (parsed.locations_any && parsed.locations_any.length){
+      idxs = idxs.filter(i => parsed.locations_any.some(L => txt(ROWS[i].Location).toLowerCase().includes(String(L).toLowerCase())));
+    }
+
+    if (parsed.keywords_all && parsed.keywords_all.length){
+      idxs = idxs.filter(i => {
+        const hay = `${txt(ROWS[i].Name)} ${txt(ROWS[i].Notes)} ${txt(ROWS[i].Vendor)}`.toLowerCase();
+        return parsed.keywords_all.every(tok => hay.includes(String(tok).toLowerCase()));
+      });
+    }
+    if (parsed.keywords_any && parsed.keywords_any.length){
+      idxs = idxs.filter(i => {
+        const hay = `${txt(ROWS[i].Name)} ${txt(ROWS[i].Notes)} ${txt(ROWS[i].Vendor)}`.toLowerCase();
+        return parsed.keywords_any.some(tok => hay.includes(String(tok).toLowerCase()));
+      });
+    }
+
+    if (HAS_SMILES){
+      if (parsed.smarts_all && parsed.smarts_all.length){
+        idxs = idxs.filter(i => {
+          const smi = txt(ROWS[i].SMILES); if (!smi) return false;
+          return parsed.smarts_all.every(p=>smilesHasSmarts(smi, p));
+        });
+      }
+      if (parsed.smarts_any_groups && parsed.smarts_any_groups.length){
+        idxs = idxs.filter(i => {
+          const smi = txt(ROWS[i].SMILES); if (!smi) return false;
+          return parsed.smarts_any_groups.every(group => group.some(p => smilesHasSmarts(smi, p)));
+        });
+      }
+    }
+
+    renderResults(idxs.map(i => ({ ...ROWS[i], __score: scores.find(s => s.i===i)?.s ?? 0 })));
+    if (status) status.textContent = `完成（候选 200 条 → 过滤后 ${idxs.length} 条）`;
+  }
+
+  function renderResults(rows){
+    const tbody = document.getElementById('resultBody');
+    tbody.innerHTML = '';
+    document.getElementById('resultCount').textContent = rows.length;
+    rows.slice(0, 1000).forEach((r, idx) => {
+      const tr = document.createElement('tr');
+      tr.innerHTML = `
+        <td class="px-3 py-2">${idx+1}</td>
+        <td class="px-3 py-2">${txt(r.Name)}</td>
+        <td class="px-3 py-2">${txt(r.CAS)}</td>
+        <td class="px-3 py-2 font-mono text-xs">${txt(r.SMILES)}</td>
+        <td class="px-3 py-2">${txt(r.Location)}</td>
+        <td class="px-3 py-2">${txt(r.Vendor)}</td>
+        <td class="px-3 py-2">${txt(r.Notes)}</td>
+        <td class="px-3 py-2">${(r.__score ?? 0).toFixed(3)}</td>
+      `;
+      tbody.appendChild(tr);
+    });
+    document.getElementById('btnExport').disabled = rows.length === 0;
+    document.getElementById('btnExport').onclick = () => {
+      const clean = rows.map(({__score, ...rest}) => ({...rest, score: __score}));
+      downloadCSV('search_results.csv', clean);
+    };
+  }
+
+  function downloadCSV(filename, rows){
+    const header = Object.keys(rows[0] || {});
+    const csv = [header.join(',')].concat(rows.map(r => header.map(k => {
+      const v = r[k] ?? '';
+      if (/[",\n]/.test(String(v))) return '"' + String(v).replace(/"/g,'""') + '"';
+      return String(v);
+    }).join(','))).join('\n');
+    const blob = new Blob([csv], {type:'text/csv;charset=utf-8;'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+  }
+
+  // -------------------- Wire UI --------------------
+  document.getElementById('btnToggleSettings').addEventListener('click', ()=>{
+    const p = document.getElementById('settingsPanel');
+    p.classList.toggle('hidden');
+    if (!p.classList.contains('hidden')){
+      const conf = getConcepts();
+      document.getElementById('conceptsJson').value = JSON.stringify(conf, null, 2);
+    }
+  });
+
+  function downloadText(filename, text){
+    const blob = new Blob([text], {type:'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename; a.click();
+  }
+
+  document.getElementById('btnConceptsLoadSample').addEventListener('click', ()=>{
+    document.getElementById('conceptsJson').value = JSON.stringify(sampleConcepts(), null, 2);
+  });
+  document.getElementById('btnConceptsSave').addEventListener('click', ()=>{
+    try{ const obj = JSON.parse(document.getElementById('conceptsJson').value || '{"concepts":{}}'); setConcepts(obj); alert('已保存到浏览器'); }catch(e){ alert('JSON 无法解析：'+e); }
+  });
+  document.getElementById('btnConceptsReset').addEventListener('click', ()=>{
+    localStorage.removeItem('chem-inventory-concepts');
+    document.getElementById('conceptsJson').value = JSON.stringify({concepts:{}}, null, 2);
+  });
+  document.getElementById('btnConceptsDownload').addEventListener('click', ()=>{
+    const text = document.getElementById('conceptsJson').value || JSON.stringify({concepts:{}}, null, 2);
+    downloadText('chem-inventory-concepts.json', text);
+  });
+  document.getElementById('btnConceptsUpload').addEventListener('click', ()=>document.getElementById('conceptsUpload').click());
+  document.getElementById('conceptsUpload').addEventListener('change', async (e)=>{
+    const f = e.target.files?.[0]; if (!f) return;
+    const text = await f.text();
+    try{ JSON.parse(text); document.getElementById('conceptsJson').value = text; alert('已载入，别忘了“保存到浏览器”'); }catch(e){ alert('这不是合法 JSON'); }
+  });
+
+  document.getElementById('btnLoad').addEventListener('click', async () => {
+    const f = document.getElementById('fileInput').files?.[0];
+    if (!f) { alert('请选择 CSV 文件'); return; }
+    document.getElementById('btnLoad').disabled = true;
+    document.getElementById('loadStatus').textContent = '解析 CSV…';
+    const raw = await new Promise((resolve, reject) => {
+      Papa.parse(f, { header:true, skipEmptyLines:true, complete:r=>resolve(r.data), error:reject });
+    });
+    await buildIndex(raw);
+    document.getElementById('btnLoad').disabled = false;
+  });
+
+  document.getElementById('btnFetchSheet').addEventListener('click', async () => {
+    const u = document.getElementById('gsheetUrl').value.trim();
+    if (!u) { alert('请粘贴 Google Sheet 链接'); return; }
+    const btn = document.getElementById('btnFetchSheet');
+    const st = document.getElementById('sheetStatus');
+    btn.disabled = true; st.textContent = '拉取数据…';
+    try{
+      const text = await fetchCSVFromGSheet(u);
+      st.textContent = '解析 CSV…';
+      const rows = await rowsFromCSVText(text);
+      await buildIndex(rows);
+      st.textContent = `加载完成（${rows.length} 条）`;
+    }catch(e){
+      console.error(e);
+      st.textContent = '加载失败：请确认已“发布到网络”（CSV）或共享为 Anyone with the link。';
+    }finally{
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btnSearch').addEventListener('click', searchNow);
+  document.getElementById('qInput').addEventListener('keydown', (e)=>{ if (e.key==='Enter') searchNow(); });
+</script>
+</body>
+</html>
